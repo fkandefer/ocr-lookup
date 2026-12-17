@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""ocrlookup: zaznacz fragment ekranu -> OCR (Apple Vision) -> wyszukaj w lokalnej bazie.
+
+Użycie:
+  ocrlookup snap              zaznacz obszar ekranu, rozpoznaj tekst, pokaż najlepsze dopasowanie
+  ocrlookup snap --clip       jak wyżej + skopiuj odpowiedź do schowka
+  ocrlookup text "..."        wyszukaj podany tekst (bez OCR)
+  ocrlookup image plik.png    OCR z pliku obrazka + wyszukanie
+  ocrlookup add               dodaj wpis interaktywnie
+  ocrlookup import plik.json  zaimportuj plik z wpisami do bazy
+  ocrlookup list              wypisz wpisy w bazie
+
+Baza: wszystkie pliki *.json w katalogu db/ (albo $OCRLOOKUP_DB).
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DB_DIR = Path(os.environ.get("OCRLOOKUP_DB", HERE / "db"))
+USER_DB = DB_DIR / "my_entries.json"
+MIN_SCORE = 0.45
+
+
+# ---------------------------------------------------------------- baza danych
+
+@dataclass
+class Entry:
+    id: str
+    text: str            # tekst, po którym szukamy (np. treść pytania)
+    answer: str          # to, co pokazujemy jako odpowiedź
+    explanation: str = ""
+    source: str = ""
+    pairs: list | None = None   # pytania typu "dopasuj": [[lewa, prawa], ...]
+
+
+# kolory par (terminal ANSI / nakładka RGB) – ta sama kolejność
+PAIR_ANSI = ["\033[38;5;117m", "\033[38;5;215m", "\033[38;5;156m", "\033[38;5;213m",
+             "\033[38;5;228m", "\033[38;5;210m", "\033[38;5;123m"]
+RESET = "\033[0m"
+
+
+def pair_line(left: str, right: str) -> str:
+    return f"● {left}  →  {right}"
+
+
+def _entry_from_dict(d: dict, source: str, idx: int) -> Entry | None:
+    text = d.get("text") or d.get("question") or d.get("q")
+    if not text:
+        return None
+    pairs = d.get("pairs")
+    # Format "dopasuj": pairs = [[lewa, prawa], ...]
+    if isinstance(pairs, list) and pairs:
+        answer = "\n".join(pair_line(l, r) for l, r in pairs)
+    # Format quizowy: options + answer jako lista indeksów
+    elif "options" in d and isinstance(d.get("answer"), list):
+        opts = d["options"]
+        answer = "\n".join(f"✔ {opts[i]}" for i in d["answer"] if 0 <= i < len(opts))
+    else:
+        answer = d.get("answer") or d.get("a") or ""
+        if isinstance(answer, list):
+            answer = "\n".join(map(str, answer))
+    return Entry(
+        id=str(d.get("id", f"{source}#{idx}")),
+        text=text,
+        answer=str(answer),
+        explanation=d.get("explanation", ""),
+        source=source,
+        pairs=pairs if isinstance(pairs, list) and pairs else None,
+    )
+
+
+def load_db() -> list[Entry]:
+    entries: list[Entry] = []
+    if not DB_DIR.exists():
+        return entries
+    for f in sorted(DB_DIR.glob("*.json")):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            print(f"[!] Pomijam {f.name}: błędny JSON ({e})", file=sys.stderr)
+            continue
+        if isinstance(data, dict):
+            items = data.get("questions") or data.get("entries") or []
+        else:
+            items = data
+        for i, d in enumerate(items):
+            e = _entry_from_dict(d, f.name, i)
+            if e:
+                entries.append(e)
+    return entries
+
+
+def save_user_entry(text: str, answer: str, explanation: str = "") -> None:
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    data = {"entries": []}
+    if USER_DB.exists():
+        data = json.loads(USER_DB.read_text(encoding="utf-8"))
+    n = len(data["entries"]) + 1
+    data["entries"].append({"id": f"u{n:03d}", "text": text, "answer": answer, "explanation": explanation})
+    USER_DB.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------- dopasowanie
+
+def normalize(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s.lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.replace("ł", "l")
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def score(query: str, target: str) -> float:
+    """0..1. Łączy podobieństwo sekwencji z pokryciem słów, więc działa też,
+    gdy zaznaczysz tylko kawałek pytania albo pytanie razem z odpowiedziami."""
+    q, t = normalize(query), normalize(target)
+    if not q or not t:
+        return 0.0
+    qw, tw = set(q.split()), set(t.split())
+    overlap = len(qw & tw)
+    cover_t = overlap / len(tw)          # ile słów wpisu jest w zaznaczeniu
+    cover_q = overlap / len(qw)          # ile słów zaznaczenia jest we wpisie
+    seq = difflib.SequenceMatcher(None, q, t, autojunk=False).ratio()
+    # fragment: najlepsze dopasowanie krótszego tekstu w dłuższym
+    short, long_ = (q, t) if len(q) <= len(t) else (t, q)
+    sm = difflib.SequenceMatcher(None, long_, short, autojunk=False)
+    blocks = sum(b.size for b in sm.get_matching_blocks())
+    partial = blocks / len(short)
+    return max(seq, 0.5 * partial + 0.5 * max(cover_t, cover_q) * (0.6 + 0.4 * min(cover_t, cover_q) ** 0.5))
+
+
+def search(query: str, entries: list[Entry], k: int = 3) -> list[tuple[float, Entry]]:
+    ranked = sorted(((score(query, e.text), e) for e in entries), key=lambda x: x[0], reverse=True)
+    return ranked[:k]
+
+
+# ---------------------------------------------------------------- OCR
+
+def _pad_to_aspect(img, max_ratio: float = 2.5):
+    """Vision myli kolejność linii przy bardzo wąskich/długich obrazkach
+    (np. zaznaczona jedna linijka). Dopełniamy białym tłem do rozsądnych proporcji."""
+    import Quartz
+
+    w, h = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
+    if w == 0 or h == 0 or max(w / h, h / w) <= max_ratio:
+        return img
+    nw, nh = (w, int(w / max_ratio)) if w > h else (int(h / max_ratio), h)
+    cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    ctx = Quartz.CGBitmapContextCreate(None, nw, nh, 8, 0, cs, Quartz.kCGImageAlphaPremultipliedLast)
+    Quartz.CGContextSetRGBFillColor(ctx, 1, 1, 1, 1)
+    Quartz.CGContextFillRect(ctx, Quartz.CGRectMake(0, 0, nw, nh))
+    # rysujemy przy górnej/lewej krawędzi
+    Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, nh - h, w, h), img)
+    return Quartz.CGBitmapContextCreateImage(ctx)
+
+
+def ocr_image(path: str, langs: list[str]) -> str:
+    import Quartz
+    import Vision
+    from Foundation import NSURL
+
+    url = NSURL.fileURLWithPath_(path)
+    src = Quartz.CGImageSourceCreateWithURL(url, None)
+    if src is None:
+        raise RuntimeError(f"Nie mogę otworzyć obrazka: {path}")
+    img = _pad_to_aspect(Quartz.CGImageSourceCreateImageAtIndex(src, 0, None))
+
+    req = Vision.VNRecognizeTextRequest.alloc().init()
+    req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    req.setUsesLanguageCorrection_(True)
+    req.setRecognitionLanguages_(langs)
+    handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(img, None)
+    ok, err = handler.performRequests_error_([req], None)
+    if not ok:
+        raise RuntimeError(f"Błąd OCR: {err}")
+    lines = []
+    for obs in req.results() or []:
+        cand = obs.topCandidates_(1)
+        if cand:
+            lines.append(cand[0].string())
+    return "\n".join(lines)
+
+
+def capture_region() -> str | None:
+    """Natywne zaznaczanie obszaru macOS (celownik). Esc = anuluj."""
+    fd, path = tempfile.mkstemp(suffix=".png", prefix="ocrlookup_")
+    os.close(fd)
+    subprocess.run(["screencapture", "-i", "-x", path], check=False)
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        os.unlink(path)
+        return None
+    return path
+
+
+# ---------------------------------------------------------------- wyjście
+
+def to_clipboard(text: str) -> None:
+    subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)
+
+
+def popup(title: str, body: str) -> None:
+    def esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+    script = f'display dialog "{esc(body)}" with title "{esc(title)}" buttons {{"OK"}} default button "OK"'
+    subprocess.run(["osascript", "-e", script], check=False, capture_output=True)
+
+
+UI = {"mode": None, "corner": "br", "seconds": 6.0, "opacity": 0.75}
+
+
+def overlay(text: str, sub: str = "", pairs: list | None = None) -> None:
+    """Uruchamia delikatną nakładkę w osobnym, odłączonym procesie,
+    żeby skrót w Skrótach kończył się od razu."""
+    cmd = [sys.executable, str(HERE / "overlay.py"), "--text", text, "--sub", sub,
+           "--corner", UI["corner"], "--seconds", str(UI["seconds"]), "--opacity", str(UI["opacity"])]
+    if pairs:
+        cmd += ["--pairs", json.dumps(pairs, ensure_ascii=False)]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+def show(text: str, sub: str, dialog_body: str, pairs: list | None = None) -> None:
+    if UI["mode"] == "overlay":
+        overlay(text, sub, pairs)
+    elif UI["mode"] == "dialog":
+        popup("OCR Lookup", dialog_body)
+
+
+def report(query: str, entries: list[Entry], *, clip: bool, show_ocr: bool) -> int:
+    if show_ocr:
+        print("── Rozpoznany tekst ──────────────────────")
+        print(query.strip() or "(pusto)")
+        print()
+    if not query.strip():
+        msg = "Nie rozpoznano żadnego tekstu."
+        print(msg)
+        show("Nie rozpoznano tekstu", "", msg)
+        return 1
+    results = search(query, entries)
+    if not results or results[0][0] < MIN_SCORE:
+        best = f" (najlepszy wynik: {results[0][0]:.0%})" if results else ""
+        msg = f"Brak pasującego wpisu w bazie{best}."
+        print(msg)
+        if clip:
+            to_clipboard(query)
+            print("Rozpoznany tekst skopiowano do schowka.")
+        sub = f"najlepszy wynik {results[0][0]:.0%}" if results else ""
+        show("brak dopasowania", sub, msg + "\n\nRozpoznany tekst:\n" + query[:400])
+        return 2
+
+    s, e = results[0]
+    print(f"── Dopasowanie {s:.0%}  [{e.source} / {e.id}] ──")
+    print(e.text)
+    print()
+    if e.pairs and sys.stdout.isatty():
+        for i, (l, r) in enumerate(e.pairs):
+            c = PAIR_ANSI[i % len(PAIR_ANSI)]
+            print(f"{c}● {l}{RESET}  →  {c}\033[1m{r}{RESET}")
+    else:
+        print(e.answer)
+    if e.explanation:
+        print(f"\nℹ {e.explanation}")
+    others = [(sc, x) for sc, x in results[1:] if sc >= MIN_SCORE]
+    if others:
+        print("\nInne kandydaty:")
+        for sc, x in others:
+            print(f"  {sc:.0%}  {x.text[:90]}")
+    if clip:
+        to_clipboard(e.answer.replace("✔ ", ""))
+    body = f"Dopasowanie: {s:.0%}\n\n{e.text}\n\n{e.answer}"
+    if e.explanation:
+        body += f"\n\n{e.explanation}"
+    q_short = e.text if len(e.text) <= 60 else e.text[:57].rstrip() + "…"
+    show(e.answer.replace("✔ ", ""), f"{s:.0%} · {q_short}", body, e.pairs)
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="ocrlookup", description="OCR zaznaczenia + wyszukiwanie w lokalnej bazie.")
+    p.add_argument("--langs", default="pl-PL,en-US", help="języki OCR (domyślnie pl-PL,en-US)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    for name in ("snap", "image", "text"):
+        sp = sub.add_parser(name)
+        if name == "image":
+            sp.add_argument("path")
+        if name == "text":
+            sp.add_argument("query")
+        sp.add_argument("--clip", action="store_true", help="skopiuj odpowiedź do schowka")
+        sp.add_argument("--gui", action="store_true", help="pokaż wynik w delikatnej nakładce w rogu ekranu")
+        sp.add_argument("--dialog", action="store_true", help="pokaż wynik w klasycznym okienku macOS")
+        sp.add_argument("--corner", default="br", choices=["br", "bl", "tr", "tl"],
+                        help="róg nakładki: br/bl/tr/tl (domyślnie prawy dolny)")
+        sp.add_argument("--seconds", type=float, default=6.0, help="ile sekund widać nakładkę")
+        sp.add_argument("--opacity", type=float, default=0.75, help="przezroczystość nakładki 0.1-1")
+        sp.add_argument("--quiet", action="store_true", help="nie wypisuj rozpoznanego tekstu")
+        sp.add_argument("--keep", action="store_true", help="nie usuwaj zrzutu ekranu")
+
+    sub.add_parser("add")
+    ip = sub.add_parser("import")
+    ip.add_argument("path")
+    sub.add_parser("list")
+    lp = sub.add_parser("learn", help="tryb nauki z pytań w study/")
+    lp.add_argument("--reset", action="store_true", help="wyzeruj postęp")
+    args = p.parse_args(argv)
+    langs = [x.strip() for x in args.langs.split(",") if x.strip()]
+
+    if args.cmd == "learn":
+        import learn
+        return learn.main(["--reset"] if args.reset else [])
+
+    if args.cmd == "add":
+        text = input("Tekst / pytanie: ").strip()
+        answer = input("Odpowiedź: ").strip()
+        expl = input("Wyjaśnienie (opcjonalnie): ").strip()
+        if not text or not answer:
+            print("Tekst i odpowiedź są wymagane.")
+            return 1
+        save_user_entry(text, answer, expl)
+        print(f"Zapisano w {USER_DB}")
+        return 0
+
+    if args.cmd == "import":
+        src = Path(args.path)
+        json.loads(src.read_text(encoding="utf-8"))  # walidacja
+        DB_DIR.mkdir(parents=True, exist_ok=True)
+        dst = DB_DIR / src.name
+        shutil.copyfile(src, dst)
+        print(f"Zaimportowano do {dst}")
+        return 0
+
+    if getattr(args, "dialog", False):
+        UI["mode"] = "dialog"
+    elif getattr(args, "gui", False):
+        UI["mode"] = "overlay"
+    if UI["mode"]:
+        UI.update(corner=args.corner, seconds=args.seconds, opacity=args.opacity)
+
+    entries = load_db()
+
+    if args.cmd == "list":
+        for e in entries:
+            print(f"[{e.source}/{e.id}] {e.text[:100]}")
+        print(f"\nRazem: {len(entries)} wpisów w {DB_DIR}")
+        return 0
+
+    if not entries:
+        print(f"Baza jest pusta ({DB_DIR}). Dodaj wpisy: ocrlookup add / ocrlookup import plik.json")
+        return 1
+
+    if args.cmd == "text":
+        return report(args.query, entries, clip=args.clip, show_ocr=False)
+
+    if args.cmd == "image":
+        query = ocr_image(str(Path(args.path).resolve()), langs)
+        return report(query, entries, clip=args.clip, show_ocr=not args.quiet)
+
+    # snap
+    path = capture_region()
+    if path is None:
+        print("Anulowano.")
+        return 1
+    try:
+        query = ocr_image(path, langs)
+    finally:
+        if args.keep:
+            print(f"Zrzut: {path}")
+        else:
+            os.unlink(path)
+    return report(query, entries, clip=args.clip, show_ocr=not args.quiet)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

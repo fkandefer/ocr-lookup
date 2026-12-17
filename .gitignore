@@ -1,0 +1,13 @@
+# Twoja baza pytań i dane do nauki zostają lokalnie
+db/
+db_backup_*/
+study/
+
+# Środowisko i śmieci
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Wyeksportowane skróty macOS (zawierają lokalne ścieżki)
+*.shortcut
