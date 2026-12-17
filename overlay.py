@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Delikatna nakładka w rogu ekranu: półprzezroczysty tekst, bez fokusu,
-przepuszcza kliknięcia, sama znika po kilku sekundach.
+"""Subtle overlay in a screen corner: semi-transparent text, never takes focus,
+lets clicks through and fades out by itself after a few seconds.
 
-Użycie: overlay.py --text "..." [--sub "..."] [--seconds 6] [--corner br] [--opacity 0.7]
+Usage: overlay.py --text "..." [--sub "..."] [--seconds 6] [--corner br] [--opacity 0.7]
 """
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def _label(text: str, size: float, alpha: float, weight=AppKit.NSFontWeightRegul
     return tf
 
 
-# kolory par – te same co w terminalu (ocrlookup.PAIR_ANSI)
+# pair colors - same as in the terminal (ocrlookup.PAIR_ANSI)
 PAIR_RGB = [(0.53, 0.84, 1.0), (1.0, 0.69, 0.37), (0.69, 1.0, 0.53), (1.0, 0.53, 1.0),
             (1.0, 1.0, 0.53), (1.0, 0.53, 0.53), (0.53, 1.0, 1.0)]
 
@@ -78,7 +78,7 @@ def _pair_label(left: str, right: str, rgb) -> NSTextField:
 
 def build_window(text: str, sub: str, corner: str, opacity: float = 0.75, pairs=None):
     if pairs:
-        labels = [_pair_label(l, r, PAIR_RGB[i % len(PAIR_RGB)]) for i, (l, r) in enumerate(pairs)]
+        labels = [_pair_label(left, right, PAIR_RGB[i % len(PAIR_RGB)]) for i, (left, right) in enumerate(pairs)]
     else:
         labels = [_label(text, 14, 0.92, AppKit.NSFontWeightMedium)]
     if sub:
@@ -170,8 +170,8 @@ def main() -> int:
     p.add_argument("--seconds", type=float, default=6.0)
     p.add_argument("--corner", default="br", choices=["br", "bl", "tr", "tl"])
     p.add_argument("--opacity", type=float, default=0.75)
-    p.add_argument("--pairs", help='JSON: [["lewa","prawa"], ...] – pytanie typu "dopasuj"')
-    p.add_argument("--render", help="zamiast wyświetlać, zapisz podgląd do PNG (test)")
+    p.add_argument("--pairs", help='JSON: [["left","right"], ...] - a "match" question')
+    p.add_argument("--render", help="instead of showing, save a PNG preview (testing)")
     a = p.parse_args()
 
     app = NSApplication.sharedApplication()

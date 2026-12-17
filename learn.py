@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Tryb nauki: losuje pytania z study/*.json, sprawdza odpowiedzi i częściej
-wraca do tych, na których się mylisz (system pudełek Leitnera).
+"""Study mode: draws questions from study/*.json, checks your answers and
+brings back the ones you get wrong more often (Leitner box system).
 
-Format plików taki sam jak w db/:
+Same file format as in db/:
   {"questions": [{"id": "...", "text": "...", "options": [...], "answer": [1, 2], "explanation": "..."}]}
-Pytania bez "options" działają jak fiszki: Enter odsłania odpowiedź ("answer" jako tekst),
-a potem sam oceniasz, czy umiałeś.
+Questions without "options" work as flashcards: Enter reveals the answer ("answer" as text),
+then you grade yourself.
 """
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 STUDY_DIR = Path(os.environ.get("OCRLOOKUP_STUDY", HERE / "study"))
 PROGRESS = STUDY_DIR / ".progress.json"
-BOXES = 5                      # pudełko 0 = nie umiesz, 4 = opanowane
-WEIGHTS = [16, 8, 4, 2, 1]     # jak często losować pytania z danego pudełka
+BOXES = 5                      # box 0 = not known, 4 = mastered
+WEIGHTS = [16, 8, 4, 2, 1]     # how often questions from each box are drawn
 LETTERS = "ABCDEFGHIJ"
 
-G, R, DIM, B, X = "\033[32m", "\033[31m", "\033[2m", "\033[1m", "\033[0m"
+GREEN, RED, DIM, BOLD, RESET = "\033[32m", "\033[31m", "\033[2m", "\033[1m", "\033[0m"
 
 
 def load_questions() -> list[dict]:
@@ -60,35 +60,35 @@ def pick(qs: list[dict], prog: dict, last: str | None) -> dict:
 def ask_choice(q: dict) -> bool | None:
     opts = q["options"]
     order = list(range(len(opts)))
-    random.shuffle(order)              # tasujemy, żeby uczyć się treści, a nie pozycji
+    random.shuffle(order)              # shuffle so you learn the content, not the position
     correct = {order.index(i) for i in q.get("answer", [])}
     need = len(correct)
-    print(f"\n{B}{q['text']}{X}")
+    print(f"\n{BOLD}{q['text']}{RESET}")
     for n, i in enumerate(order):
         print(f"  {LETTERS[n]}) {opts[i]}")
-    hint = f"wybierz {need} litery, np. AC" if need > 1 else "wybierz literę"
-    raw = input(f"{DIM}({hint}, q = koniec){X} > ").strip().upper()
+    hint = f"pick {need} letters, e.g. AC" if need > 1 else "pick a letter"
+    raw = input(f"{DIM}({hint}, q = quit){RESET} > ").strip().upper()
     if raw == "Q":
         return None
     chosen = {LETTERS.index(c) for c in raw if c in LETTERS[:len(opts)]}
     ok = chosen == correct
-    print((f"{G}✔ Dobrze!{X}" if ok else f"{R}✘ Źle.{X}") + " Poprawne:")
+    print((f"{GREEN}✔ Correct!{RESET}" if ok else f"{RED}✘ Wrong.{RESET}") + " Correct answer:")
     for n in sorted(correct):
-        print(f"  {G}{LETTERS[n]}) {opts[order[n]]}{X}")
+        print(f"  {GREEN}{LETTERS[n]}) {opts[order[n]]}{RESET}")
     return ok
 
 
 def ask_card(q: dict) -> bool | None:
-    print(f"\n{B}{q['text']}{X}")
-    if input(f"{DIM}(Enter = pokaż odpowiedź, q = koniec){X} ").strip().lower() == "q":
+    print(f"\n{BOLD}{q['text']}{RESET}")
+    if input(f"{DIM}(Enter = show answer, q = quit){RESET} ").strip().lower() == "q":
         return None
     ans = q.get("answer", "")
-    print(f"{G}{ans if isinstance(ans, str) else ', '.join(map(str, ans))}{X}")
+    print(f"{GREEN}{ans if isinstance(ans, str) else ', '.join(map(str, ans))}{RESET}")
     while True:
-        r = input(f"{DIM}Umiałeś? (t/n){X} > ").strip().lower()
-        if r in ("t", "n"):
-            return r == "t"
-        if r == "q":
+        reply = input(f"{DIM}Did you know it? (y/n){RESET} > ").strip().lower()
+        if reply in ("y", "n"):
+            return reply == "y"
+        if reply == "q":
             return None
 
 
@@ -97,21 +97,21 @@ def stats(qs: list[dict], prog: dict) -> str:
     for q in qs:
         counts[prog.get(q["_key"], 0)] += 1
     mastered = counts[-1]
-    return f"opanowane {mastered}/{len(qs)}  |  pudełka 0→4: " + " ".join(map(str, counts))
+    return f"mastered {mastered}/{len(qs)}  |  boxes 0→4: " + " ".join(map(str, counts))
 
 
 def main(argv: list[str]) -> int:
     if "--reset" in argv:
         PROGRESS.unlink(missing_ok=True)
-        print("Postęp wyzerowany.")
+        print("Progress reset.")
         return 0
     STUDY_DIR.mkdir(exist_ok=True)
     qs = load_questions()
     if not qs:
-        print(f"Brak pytań w {STUDY_DIR}. Wrzuć tam pliki *.json z pytaniami.")
+        print(f"No questions in {STUDY_DIR}. Put *.json question files there.")
         return 1
     prog = load_progress()
-    print(f"{len(qs)} pytań. {stats(qs, prog)}")
+    print(f"{len(qs)} questions. {stats(qs, prog)}")
     last, done, good = None, 0, 0
     try:
         while True:
@@ -126,11 +126,11 @@ def main(argv: list[str]) -> int:
             done += 1
             good += ok
             if q.get("explanation"):
-                print(f"{DIM}ℹ {q['explanation']}{X}")
-            print(f"{DIM}[{good}/{done} w tej sesji · {stats(qs, prog)}]{X}")
+                print(f"{DIM}ℹ {q['explanation']}{RESET}")
+            print(f"{DIM}[{good}/{done} this session · {stats(qs, prog)}]{RESET}")
     except (KeyboardInterrupt, EOFError):
         print()
-    print(f"\nSesja: {good}/{done} poprawnych. {stats(qs, prog)}")
+    print(f"\nSession: {good}/{done} correct. {stats(qs, prog)}")
     return 0
 
 

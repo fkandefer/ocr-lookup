@@ -1,68 +1,70 @@
 # ocrlookup
 
-Podpowiadacz odpowiedzi na macOS. Wciskasz skrót klawiszowy i zaznaczasz myszką fragment ekranu, na przykład pytanie z quizu. Program rozpoznaje tekst (OCR), szuka najbliższego pytania w Twojej lokalnej bazie i pokazuje odpowiedź w małej, półprzezroczystej nakładce w prawym dolnym rogu ekranu.
+**English** | [Polski](README.pl.md)
 
-- OCR działa offline, przez wbudowane w macOS Apple Vision (polski i angielski).
-- Wyszukiwanie jest rozmyte: działa, gdy zaznaczysz tylko kawałek pytania, gdy OCR zrobi błędy albo gdy zaznaczysz pytanie razem z odpowiedziami.
-- Nakładka nie zabiera fokusu, przepuszcza kliknięcia i znika sama po kilku sekundach.
-- Pytania typu „dopasuj” pokazują się jako kolorowe pary `lewa → prawa`.
+An answer helper for macOS. Press a keyboard shortcut and drag over part of the screen, for example a quiz question. The tool recognizes the text (OCR), finds the closest question in your local database and shows the answer in a small, semi-transparent overlay in the bottom-right corner of the screen.
 
-Baza pytań **nie jest częścią repozytorium**. Tworzysz ją sam w katalogu `db/` (opis niżej).
+- OCR runs offline, using Apple Vision built into macOS (English and Polish).
+- Matching is fuzzy. It works when you select only part of a question, when OCR makes mistakes, or when you select the question together with its answer options.
+- The overlay never takes focus, lets clicks through and fades out by itself after a few seconds.
+- "Match" questions are shown as color-coded `left → right` pairs.
 
-## Wymagania
+The question database is **not part of this repository**. You create your own in the `db/` directory (see below).
 
-- macOS (testowane na macOS 26)
+## Requirements
+
+- macOS (tested on macOS 26)
 - Python 3.10+ (`python3`)
 
-## Instalacja
+## Installation
 
 ```sh
-git clone git@github.com:fkandefer/ocr-lookup.git
+git clone https://github.com/fkandefer/ocr-lookup.git
 cd ocr-lookup
 ./setup.sh
 ```
 
-`setup.sh` tworzy środowisko `.venv`, instaluje zależności (`pyobjc`: Cocoa, Quartz, Vision) i zakłada pusty katalog `db/`.
+`setup.sh` creates a `.venv` environment, installs the dependencies (`pyobjc`: Cocoa, Quartz, Vision) and creates an empty `db/` directory.
 
-## Jak to działa
+## How it works
 
-1. `screencapture -i` (systemowy celownik macOS) robi zrzut zaznaczonego obszaru. Esc anuluje.
-2. Apple Vision (`VNRecognizeTextRequest`) rozpoznaje tekst na zrzucie.
-3. Rozpoznany tekst jest porównywany z każdym pytaniem z `db/*.json`. Ocena łączy podobieństwo ciągów (`difflib`) z pokryciem słów. Wynik poniżej 45% jest odrzucany (`MIN_SCORE` w `ocrlookup.py`).
-4. Najlepsza odpowiedź trafia do terminala, do nakładki (`overlay.py`, AppKit) i opcjonalnie do schowka.
+1. `screencapture -i` (the standard macOS crosshair) takes a screenshot of the selected area. Esc cancels.
+2. Apple Vision (`VNRecognizeTextRequest`) recognizes the text in the screenshot.
+3. The recognized text is compared with every question in `db/*.json`. The score combines string similarity (`difflib`) with word coverage. Results below 45% are rejected (`MIN_SCORE` in `ocrlookup.py`).
+4. The best answer goes to the terminal, to the overlay (`overlay.py`, AppKit) and optionally to the clipboard.
 
-## Komendy
+## Commands
 
 ```sh
-./ocrlookup snap                    # zaznacz obszar ekranu, wynik w terminalu
-./ocrlookup snap --gui --clip       # wynik w nakładce w rogu + odpowiedź w schowku
-./ocrlookup text "fragment pytania" # szukanie bez OCR
-./ocrlookup image zrzut.png         # OCR z pliku
-./ocrlookup add                     # dodaj wpis interaktywnie (db/my_entries.json)
-./ocrlookup import plik.json        # skopiuj plik z pytaniami do db/
-./ocrlookup list                    # wypisz wszystkie wpisy
-./ocrlookup learn                   # tryb nauki z pytań w study/
+./ocrlookup snap                    # select a screen area, result in the terminal
+./ocrlookup snap --gui --clip       # result in the corner overlay + answer on the clipboard
+./ocrlookup text "question fragment" # search without OCR
+./ocrlookup image screenshot.png    # OCR an image file
+./ocrlookup add                     # add an entry interactively (db/my_entries.json)
+./ocrlookup import file.json        # copy a question file into db/
+./ocrlookup list                    # list all entries
+./ocrlookup learn                   # study mode using questions in study/
 ```
 
-Opcje:
+Options:
 
-| opcja | znaczenie |
+| option | meaning |
 |---|---|
-| `--gui` | wynik w nakładce w rogu ekranu |
-| `--corner br\|bl\|tr\|tl` | róg ekranu (domyślnie `br`, prawy dolny) |
-| `--seconds 6` | jak długo nakładka jest widoczna |
-| `--opacity 0.75` | przezroczystość nakładki (0.1–1) |
-| `--dialog` | zamiast nakładki klasyczne okienko z pełnym pytaniem i wyjaśnieniem |
-| `--clip` | skopiuj odpowiedź do schowka |
-| `--quiet` | nie wypisuj rozpoznanego tekstu |
-| `--keep` | nie usuwaj zrzutu ekranu |
-| `--langs pl-PL,en-US` | języki OCR (podaj przed komendą) |
+| `--gui` | show the result in an overlay in a screen corner |
+| `--corner br\|bl\|tr\|tl` | screen corner (default `br`, bottom right) |
+| `--seconds 6` | how long the overlay stays visible |
+| `--opacity 0.75` | overlay opacity (0.1–1) |
+| `--dialog` | a classic dialog with the full question and explanation instead of the overlay |
+| `--clip` | copy the answer to the clipboard |
+| `--quiet` | do not print the recognized text |
+| `--keep` | keep the screenshot file |
+| `--langs pl-PL,en-US` | OCR languages (put it before the command) |
 
-## Dodawanie własnej bazy
+## Adding your own database
 
-Każdy plik `db/*.json` jest wczytywany automatycznie. Inny katalog wskażesz zmienną `OCRLOOKUP_DB=/ścieżka`. W jednym pliku możesz mieszać typy pytań.
+Every `db/*.json` file is loaded automatically. Point to a different directory with `OCRLOOKUP_DB=/path`. One file can mix question types.
 
-**Pytania testowe** (`answer` to indeksy poprawnych opcji, liczone od 0):
+**Multiple-choice questions** (`answer` holds the indices of the correct options, counted from 0):
 
 ```json
 {
@@ -78,7 +80,7 @@ Każdy plik `db/*.json` jest wczytywany automatycznie. Inny katalog wskażesz zm
 }
 ```
 
-**Pytania typu „dopasuj”** (każda para dostaje w nakładce swój kolor):
+**"Match" questions** (each pair gets its own color in the overlay):
 
 ```json
 {
@@ -92,38 +94,38 @@ Każdy plik `db/*.json` jest wczytywany automatycznie. Inny katalog wskażesz zm
 }
 ```
 
-**Zwykłe wpisy pytanie–odpowiedź:**
+**Plain question–answer entries:**
 
 ```json
-{ "entries": [ { "text": "treść pytania", "answer": "odpowiedź", "explanation": "opcjonalnie" } ] }
+{ "entries": [ { "text": "the question", "answer": "the answer", "explanation": "optional" } ] }
 ```
 
-Zamiast `text` może być `question` albo `q`, a zamiast `answer` może być `a`. Pojedynczy wpis dodasz też przez `./ocrlookup add`, a gotowy plik przez `./ocrlookup import plik.json`.
+Instead of `text` you can use `question` or `q`, and instead of `answer` you can use `a`. You can also add a single entry with `./ocrlookup add`, or a ready-made file with `./ocrlookup import file.json`.
 
-Wskazówka: dobra baza ma w `text` pełną treść pytania, dokładnie tak jak na ekranie. Wtedy dopasowanie zwykle przekracza 90%.
+Tip: put the full question in `text`, exactly as it appears on screen. Matches then usually score above 90%.
 
-## Skrót klawiszowy (aplikacja Skróty)
+## Keyboard shortcut (Shortcuts app)
 
-1. Otwórz aplikację **Skróty** i utwórz nowy skrót, np. „OCR Lookup”.
-2. Dodaj akcję **Uruchom skrypt powłoki** (Run Shell Script) z treścią (podmień ścieżkę na swoją):
+1. Open the **Shortcuts** app and create a new shortcut, e.g. "OCR Lookup".
+2. Add a **Run Shell Script** action with this script (adjust the path to where you cloned the repo):
    ```sh
    ~/ocr-lookup/ocrlookup snap --gui --clip --quiet
    ```
-   Ustaw powłokę na `zsh`, a „Przekaż dane wejściowe” na „do stdin”.
-3. W szczegółach skrótu (ikona ⓘ) wybierz **Dodaj skrót klawiszowy** i wciśnij np. ⌃⌥O.
-4. Przy pierwszym uruchomieniu macOS poprosi o uprawnienie **Nagrywanie ekranu**: *Ustawienia systemowe → Prywatność i ochrona → Nagrywanie ekranu*. Włącz je dla **Skrótów** (albo dla Terminala, jeśli uruchamiasz z terminala). Po włączeniu może być potrzebne ponowne uruchomienie Skrótów.
-5. Przy akcji **Uruchom skrypt powłoki** Skróty mogą też poprosić o zgodę na uruchamianie skryptów: *Skróty → Ustawienia → Zaawansowane → Zezwalaj na uruchamianie skryptów*.
+   Set the shell to `zsh` and "Pass Input" to "to stdin".
+3. In the shortcut details (the ⓘ icon) choose **Add Keyboard Shortcut** and press e.g. ⌃⌥O.
+4. On first run macOS asks for the **Screen Recording** permission: *System Settings → Privacy & Security → Screen Recording*. Turn it on for **Shortcuts** (or for Terminal if you run the tool from the terminal). You may need to restart Shortcuts afterwards.
+5. Shortcuts may also ask you to allow scripts: *Shortcuts → Settings → Advanced → Allow Running Scripts*.
 
-Od teraz: ⌃⌥O, zaznaczasz pytanie i po chwili w prawym dolnym rogu pojawia się odpowiedź (a w schowku jej tekst).
+From now on: press ⌃⌥O, select a question and a moment later the answer appears in the bottom-right corner (and its text is on the clipboard).
 
-Inny róg albo dłuższe wyświetlanie: dopisz np. `--corner tr --seconds 10 --opacity 0.5`.
+For another corner or a longer display time, append e.g. `--corner tr --seconds 10 --opacity 0.5`.
 
-## Pliki
+## Files
 
-| plik | rola |
+| file | purpose |
 |---|---|
-| `ocrlookup` | uruchamia program w środowisku `.venv` |
-| `ocrlookup.py` | zrzut ekranu, OCR, baza, wyszukiwanie, CLI |
-| `overlay.py` | nakładka w rogu ekranu (AppKit) |
-| `learn.py` | tryb nauki (system pudełek Leitnera) z plików w `study/` |
-| `setup.sh` | instalacja zależności |
+| `ocrlookup` | launcher that runs the program in `.venv` |
+| `ocrlookup.py` | screenshot, OCR, database, matching, CLI |
+| `overlay.py` | the corner overlay (AppKit) |
+| `learn.py` | study mode (Leitner box system) using files in `study/` |
+| `setup.sh` | dependency installation |
